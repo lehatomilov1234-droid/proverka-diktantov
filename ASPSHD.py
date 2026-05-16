@@ -10,14 +10,22 @@ import pymorphy3
 from PIL import Image, ImageTk
 import difflib
 import re
+import threading
+import base64
+from google import genai
+from google.genai import types
 
 # --- ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ И НАСТРОЙКИ ---
 DB_NAME = "aspshd_database.db"
 CONFIG_FILE = "settings.json"
 
+GEMINI_API_KEY = "AIzaSyBvjiwdETEjp6UNFVIKCJitq-LgMnjihOg"
+
 current_theme = "light"
 morph = None
 is_online = True
+
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 THEMES = {
     "light": {
@@ -72,6 +80,151 @@ def check_and_create_db():
         conn.commit()
     conn.close()
 
+def extract_text_from_image(image_path):
+    try:
+        if not os.path.exists(image_path):
+            return ""
+
+        with open(image_path, "rb") as f:
+            image_bytes = f.read()
+
+        mime_type = "image/jpeg"
+
+        if image_path.lower().endswith(".png"):
+            mime_type = "image/png"
+
+        response = gemini_client.models.generate_content(
+            model="gemini-3.1-flash-lite-preview",
+            contents=[
+                """
+Извлеки весь текст с изображения максимально точно.
+
+Правила:
+- Не добавляй комментарии
+- Не исправляй ошибки
+- Не добавляй пояснения
+- Не извлекай текст карандашом
+- Выдели абзац отступом
+- Верни только текст
+""",
+                types.Part.from_bytes(
+                    data=image_bytes,
+                    mime_type=mime_type
+                )
+            ]
+        )
+
+        if not response.text:
+            return ""
+
+        return response.text.strip()
+
+    except Exception as e:
+        print("OCR ERROR:", e)
+        return ""
+
+# --- GEMINI OCR ---
+
+def extract_text_from_multiple_images(image_paths):
+    full_text = []
+
+    for path in image_paths:
+        text = extract_text_from_image(path)
+        if text:
+            full_text.append(text)
+
+    return "\n".join(full_text)
+
+
+def split_ocr_text(full_text, original_text):
+    text = full_text.replace("\r", "")
+
+    dictation_part = ""
+    task1_part = ""
+    task2_part = ""
+
+    start_index = 0
+
+    original_start = original_text.strip()[:30].lower()
+
+    lowered = text.lower()
+
+    idx = lowered.find(original_start)
+
+    if idx != -1:
+        start_index = idx
+
+    text = text[start_index:]
+
+    match1 = re.search(r'\b1\b', text)
+    match2 = re.search(r'\b2\b', text)
+    match3 = re.search(r'\b3\b', text)
+
+    if match1:
+        dictation_part = text[:match1.start()].strip()
+
+        if match2:
+            task1_part = text[match1.start():match2.start()].strip()
+
+            if match3:
+                raw_task2 = text[match2.end():match3.start()]
+            else:
+                raw_task2 = text[match2.end():]
+            raw_task2 = re.sub(
+                r'^[\s\.\)\(\-—:;,_]+',
+                '',
+                raw_task2
+            )
+
+            task2_part = raw_task2.strip()
+
+        else:
+            task1_part = text[match1.start():].strip()
+
+    else:
+        dictation_part = text.strip()
+
+    return dictation_part, task1_part, task2_part
+
+
+def fill_gender_matrix(task1_text, col1_widget, col2_widget, col3_widget):
+    lines = []
+
+    for line in task1_text.splitlines():
+        cleaned = line.strip()
+
+        if cleaned:
+            lines.append(cleaned)
+
+    if not lines:
+        return
+
+    # Удаляем строку с заголовками
+    lines = lines[1:]
+
+    col1 = []
+    col2 = []
+    col3 = []
+
+    for line in lines:
+        words = line.split()
+
+        if len(words) >= 1:
+            col1.append(words[0])
+
+        if len(words) >= 2:
+            col2.append(words[1])
+
+        if len(words) >= 3:
+            col3.append(words[2])
+
+    col1_widget.delete("1.0", tk.END)
+    col2_widget.delete("1.0", tk.END)
+    col3_widget.delete("1.0", tk.END)
+
+    col1_widget.insert(tk.END, "\n".join(col1))
+    col2_widget.insert(tk.END, "\n".join(col2))
+    col3_widget.insert(tk.END, "\n".join(col3))
 
 # --- ГЛАВНОЕ ОКНО ---
 def open_main_app(previous_window=None):
@@ -180,17 +333,34 @@ def open_dictation_manager(previous_window):
     tk.Label(photo_frame, text="Оригинал (шпаргалка, до 3 фото):", font=("Arial", 12, "bold"), bg=colors["bg"],
              fg=colors["text"]).pack(side="top", anchor="w")
 
-    photo_state = {"images": [], "current_index": 0}
-
+    photo_state = {
+        "images": [],
+        "pil_images": [],
+        "current_index": 0
+    }
     def update_gallery_ui():
-        if not photo_state["images"]: return
+        if not photo_state["images"]:
+            image_label.config(
+                image="",
+                text="Нет изображения"
+            )
+            image_label.image = None
+            return
         idx = photo_state["current_index"]
         total = len(photo_state["images"])
-        image_label.config(image=photo_state["images"][idx], text="")
+        current_image = photo_state["images"][idx]
+
+        image_label.config(
+            image=current_image,
+            text=""
+        )
+
+        image_label.image = current_image
+
         lbl_photo_info.config(text=f"Фото {idx + 1} из {total}")
         btn_prev_photo.config(state="normal" if idx > 0 else "disabled")
         btn_next_photo.config(state="normal" if idx < total - 1 else "disabled")
-
+        
     def show_prev_photo():
         if photo_state["current_index"] > 0: photo_state["current_index"] -= 1; update_gallery_ui()
 
@@ -198,12 +368,36 @@ def open_dictation_manager(previous_window):
         if photo_state["current_index"] < len(photo_state["images"]) - 1: photo_state[
             "current_index"] += 1; update_gallery_ui()
 
+    def rotate_current_photo(angle):
+        if not photo_state["pil_images"]:
+            return
+        idx = photo_state["current_index"]
+
+        current_pil = photo_state["pil_images"][idx]
+
+        rotated = current_pil.rotate(
+            angle,
+            expand=True
+        )
+
+        photo_state["pil_images"][idx] = rotated
+
+        preview = rotated.copy()
+        preview.thumbnail((450, 450))
+
+        tk_image = ImageTk.PhotoImage(preview)
+
+        photo_state["images"][idx] = tk_image
+
+        image_label.config(image=tk_image)
+        image_label.image = tk_image
     def load_photos():
         filepaths = filedialog.askopenfilenames(title="Выберите фото учебника",
                                                 filetypes=[("Изображения", "*.jpg *.jpeg *.png")])
         if not filepaths: return
         if len(filepaths) > 3: filepaths = filepaths[:3]
         photo_state["images"].clear();
+        photo_state["pil_images"].clear()
         photo_state["current_index"] = 0
         for path in filepaths:
             try:
@@ -774,16 +968,32 @@ def open_checking_process_window(previous_window, original_title, original_text,
     photo_frame = tk.Frame(middle_frame, bg=colors["bg"])
     photo_frame.pack(side="left", fill="both", expand=True, padx=(0, 10))
 
-    photo_state = {"images": [], "current_index": 0}
-
+    photo_state = {
+        "images": [],
+        "pil_images": [],
+        "current_index": 0
+    }
     def update_gallery_ui():
-        if not photo_state["images"]: return
+        if not photo_state["images"]:
+            image_label.config(
+                image="",
+                text="Нет изображения"
+            )
+            image_label.image = None
+            return
+
         idx = photo_state["current_index"]
         total = len(photo_state["images"])
-        image_label.config(image=photo_state["images"][idx], text="")
+        current_image = photo_state["images"][idx]
+        image_label.config(
+            image=current_image,
+            text=""
+        )
+        image_label.image = current_image
+
         lbl_photo_info.config(text=f"Фото {idx + 1} из {total}")
         btn_prev_photo.config(state="normal" if idx > 0 else "disabled")
-        btn_next_photo.config(state="normal" if idx < total - 1 else "disabled")
+        btn_next_photo.config(state="normal" if idx < total - 1 else "disabled")        
 
     def show_prev_photo():
         if photo_state["current_index"] > 0: photo_state["current_index"] -= 1; update_gallery_ui()
@@ -791,22 +1001,89 @@ def open_checking_process_window(previous_window, original_title, original_text,
     def show_next_photo():
         if photo_state["current_index"] < len(photo_state["images"]) - 1: photo_state[
             "current_index"] += 1; update_gallery_ui()
+        
+    def rotate_current_photo(angle):
+        if not photo_state["pil_images"]:
+            return
+        idx = photo_state["current_index"]
+        # Текущее PIL изображение
+        current_pil = photo_state["pil_images"][idx]
+        # Поворот
+        rotated = current_pil.rotate(
+            angle,
+            expand=True
+        )
+        # Сохраняем
+        photo_state["pil_images"][idx] = rotated
+        # Preview
+        preview = rotated.copy()
+        preview.thumbnail((450, 450))
+        # Новый PhotoImage
+        tk_image = ImageTk.PhotoImage(preview)
+        # Обновляем
+        photo_state["images"][idx] = tk_image
+        # Перерисовываем
+        image_label.config(image=tk_image)
+        image_label.image = tk_image
 
     def load_photos():
-        filepaths = filedialog.askopenfilenames(title="Выберите фото",
-                                                filetypes=[("Изображения", "*.jpg *.jpeg *.png")])
-        if not filepaths: return
-        if len(filepaths) > 3: filepaths = filepaths[:3]
-        photo_state["images"].clear();
+        filepaths = filedialog.askopenfilenames(
+            title="Выберите фото",
+            filetypes=[("Изображения", "*.jpg *.jpeg *.png")]
+        )
+        if not filepaths:
+            return
+        if len(filepaths) > 3:
+            filepaths = filepaths[:3]
+        photo_state["images"].clear()
+        photo_state["pil_images"].clear()
         photo_state["current_index"] = 0
+        photo_state["paths"] = list(filepaths)
         for path in filepaths:
             try:
-                img = Image.open(path);
-                img.thumbnail((450, 450))
-                photo_state["images"].append(ImageTk.PhotoImage(img))
+                img = Image.open(path)
+                
+                photo_state["pil_images"].append(img.copy())
+                
+                preview = img.copy()
+                preview.thumbnail((450, 450))
+                photo_state["images"].append(
+                    ImageTk.PhotoImage(preview)
+                )
             except:
                 pass
-        if photo_state["images"]: update_gallery_ui()
+        if photo_state["images"]:
+            update_gallery_ui()
+
+        def ocr_worker():
+            try:
+                student_text_display.delete("1.0", tk.END)
+                student_text_display.insert(tk.END, "Идет распознавание текста...")
+
+                full_text = extract_text_from_multiple_images(photo_state["paths"])
+
+                dictation_text, task1_text, task2_text = split_ocr_text(
+                    full_text,
+                    original_text
+                )
+
+                student_text_display.delete("1.0", tk.END)
+                student_text_display.insert(tk.END, dictation_text)
+
+                task2_text_display.delete("1.0", tk.END)
+                task2_text_display.insert(tk.END, task2_text)
+
+                fill_gender_matrix(
+                    task1_text,
+                    col1_text,
+                    col2_text,
+                    col3_text
+                    )
+
+            except Exception as e:
+                messagebox.showerror("OCR ошибка", str(e))
+
+        threading.Thread(target=ocr_worker, daemon=True).start()
 
     tk.Label(photo_frame, text="Фотографии работы (до 3 шт):", font=("Arial", 12, "bold"), bg=colors["bg"],
              fg=colors["text"]).pack(side="top", anchor="w")
@@ -815,6 +1092,24 @@ def open_checking_process_window(previous_window, original_title, original_text,
 
     gallery_nav_frame = tk.Frame(photo_frame, bg=colors["bg"])
     gallery_nav_frame.pack(side="bottom", fill="x", pady=5)
+    rotate_frame = tk.Frame(photo_frame,bg=colors["bg"])
+
+    rotate_frame.pack(side="bottom",pady=5)
+    tk.Button(
+        rotate_frame,
+        text="↩ Влево",
+        font=("Arial", 10, "bold"),
+        bg=colors["accent"],fg=colors["text"],
+        command=lambda: rotate_current_photo(90)
+    ).pack(side="left", padx=5)
+    tk.Button(
+        rotate_frame,
+        text="↪ Вправо",
+        font=("Arial", 10, "bold"),
+        bg=colors["accent"],
+        fg=colors["text"],
+        command=lambda: rotate_current_photo(-90)
+    ).pack(side="left", padx=5)
     btn_prev_photo = tk.Button(gallery_nav_frame, text="⬅", font=("Arial", 12, "bold"), bg=colors["accent"],
                                fg=colors["text"], state="disabled", command=show_prev_photo)
     btn_prev_photo.pack(side="left", padx=5)
